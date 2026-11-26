@@ -27,7 +27,6 @@ func getEnv(k, fallback string) string {
 	return fallback
 }
 
-// --- Ollama Structs ---
 type OllamaMessage struct {
 	Role    string `json:"role"`
 	Content string `json:"content"`
@@ -48,14 +47,20 @@ type OllamaReq struct {
 }
 
 type OllamaResp struct {
-	Model     string         `json:"model"`
-	CreatedAt string         `json:"created_at"`
-	Response  string         `json:"response,omitempty"`
-	Message   *OllamaMessage `json:"message,omitempty"`
-	Done      bool           `json:"done"`
+	Model              string         `json:"model"`
+	CreatedAt          string         `json:"created_at"`
+	Response           string         `json:"response,omitempty"`
+	Message            *OllamaMessage `json:"message,omitempty"`
+	Done               bool           `json:"done"`
+	DoneReason         string         `json:"done_reason,omitempty"`
+	TotalDuration      int64          `json:"total_duration,omitempty"`
+	LoadDuration       int64          `json:"load_duration,omitempty"`
+	PromptEvalCount    int            `json:"prompt_eval_count,omitempty"`
+	PromptEvalDuration int64          `json:"prompt_eval_duration,omitempty"`
+	EvalCount          int            `json:"eval_count,omitempty"`
+	EvalDuration       int64          `json:"eval_duration,omitempty"`
 }
 
-// --- Legacy Structs (/v1/generate) ---
 type LegacyReq struct {
 	Prompt    string `json:"prompt"`
 	MaxTokens int    `json:"max_tokens"`
@@ -89,7 +94,7 @@ func handleOllama(w http.ResponseWriter, r *http.Request, isChat bool) {
 		return
 	}
 
-	stream := true // Ollama mặc định stream: true nếu client không truyền
+	stream := true
 	if req.Stream != nil {
 		stream = *req.Stream
 	}
@@ -104,6 +109,7 @@ func handleOllama(w http.ResponseWriter, r *http.Request, isChat bool) {
 	mu.Lock()
 	defer mu.Unlock()
 
+	startTime := time.Now()
 	cmd := exec.Command("/asm-llm",
 		"--model", "/model.asmbin",
 		"--prompt", fullPrompt,
@@ -130,38 +136,46 @@ func handleOllama(w http.ResponseWriter, r *http.Request, isChat bool) {
 		w.Header().Set("Content-Type", "application/x-ndjson")
 		flusher, _ := w.(http.Flusher)
 		reader := bufio.NewReader(stdout)
-		buf := make([]byte, 64)
+		runeCount := 0
 
 		for {
-			n, readErr := reader.Read(buf)
-			if n > 0 {
-				chunk := string(buf[:n])
-				resp := OllamaResp{
-					Model:     mName,
-					CreatedAt: time.Now().UTC().Format(time.RFC3339Nano),
-					Done:      false,
-				}
-				if isChat {
-					resp.Message = &OllamaMessage{Role: "assistant", Content: chunk}
-				} else {
-					resp.Response = chunk
-				}
-				b, _ := json.Marshal(resp)
-				w.Write(append(b, '\n'))
-				if flusher != nil {
-					flusher.Flush()
-				}
-			}
+			rn, _, readErr := reader.ReadRune()
 			if readErr != nil {
 				break
+			}
+			runeCount++
+			chunk := string(rn)
+			resp := OllamaResp{
+				Model:     mName,
+				CreatedAt: time.Now().UTC().Format(time.RFC3339Nano),
+				Done:      false,
+			}
+			if isChat {
+				resp.Message = &OllamaMessage{Role: "assistant", Content: chunk}
+			} else {
+				resp.Response = chunk
+			}
+			b, _ := json.Marshal(resp)
+			w.Write(append(b, '\n'))
+			if flusher != nil {
+				flusher.Flush()
 			}
 		}
 		cmd.Wait()
 
+		totalDur := time.Since(startTime).Nanoseconds()
+		estTokens := max(1, runeCount/4)
 		finalResp := OllamaResp{
-			Model:     mName,
-			CreatedAt: time.Now().UTC().Format(time.RFC3339Nano),
-			Done:      true,
+			Model:              mName,
+			CreatedAt:          time.Now().UTC().Format(time.RFC3339Nano),
+			Done:               true,
+			DoneReason:         "stop",
+			TotalDuration:      totalDur,
+			LoadDuration:       10_000_000,
+			PromptEvalCount:    max(1, len(fullPrompt)/4),
+			PromptEvalDuration: totalDur / 5,
+			EvalCount:          estTokens,
+			EvalDuration:       (totalDur * 4) / 5,
 		}
 		if isChat {
 			finalResp.Message = &OllamaMessage{Role: "assistant", Content: ""}
@@ -178,11 +192,20 @@ func handleOllama(w http.ResponseWriter, r *http.Request, isChat bool) {
 	outBytes, _ := io.ReadAll(stdout)
 	cmd.Wait()
 	text := strings.TrimSpace(string(outBytes))
+	totalDur := time.Since(startTime).Nanoseconds()
+	estTokens := max(1, len([]rune(text))/4)
 
 	resp := OllamaResp{
-		Model:     mName,
-		CreatedAt: time.Now().UTC().Format(time.RFC3339Nano),
-		Done:      true,
+		Model:              mName,
+		CreatedAt:          time.Now().UTC().Format(time.RFC3339Nano),
+		Done:               true,
+		DoneReason:         "stop",
+		TotalDuration:      totalDur,
+		LoadDuration:       10_000_000,
+		PromptEvalCount:    max(1, len(fullPrompt)/4),
+		PromptEvalDuration: totalDur / 5,
+		EvalCount:          estTokens,
+		EvalDuration:       (totalDur * 4) / 5,
 	}
 	if isChat {
 		resp.Message = &OllamaMessage{Role: "assistant", Content: text}
@@ -217,7 +240,6 @@ func handleLegacyGenerate(w http.ResponseWriter, r *http.Request) {
 }
 
 func main() {
-	// Healthcheck mặc định của Ollama client
 	http.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/" {
 			fmt.Fprint(w, "Ollama is running")
@@ -231,10 +253,14 @@ func main() {
 		fmt.Fprint(w, `{"version":"0.6.0"}`)
 	})
 
-	// Danh sách model để Open WebUI / client tự nhận diện
 	http.HandleFunc("/api/tags", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		fmt.Fprintf(w, `{"models":[{"name":"%s","model":"%s","size":641204224,"details":{"family":"qwen3","parameter_size":"0.6B","quantization_level":"Q8_0"}}]}`, modelName, modelName)
+		fmt.Fprintf(w, `{"models":[{"name":"%s","model":"%s","modified_at":"2026-11-26T00:00:00Z","size":641204224,"digest":"sha256:0000000000000000000000000000000000000000000000000000000000000000","details":{"parent_model":"","format":"asmbin","family":"qwen3","families":["qwen3"],"parameter_size":"0.6B","quantization_level":"Q8_0"}}]}`, modelName, modelName)
+	})
+
+	http.HandleFunc("/api/show", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"modelfile":"FROM qwen3:0.6b-asm","parameters":"num_ctx 4096","template":"{{ .Prompt }}","details":{"parent_model":"","format":"asmbin","family":"qwen3","families":["qwen3"],"parameter_size":"0.6B","quantization_level":"Q8_0"}}`)
 	})
 
 	http.HandleFunc("/api/generate", func(w http.ResponseWriter, r *http.Request) {
