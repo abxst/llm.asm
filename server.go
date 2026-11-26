@@ -78,8 +78,32 @@ func buildChatML(system string, messages []OllamaMessage, prompt string) string 
 	} else if prompt != "" {
 		sb.WriteString("<|im_start|>user\n" + prompt + "<|im_end|>\n")
 	}
-	sb.WriteString("<|im_start|>assistant\n")
+	// Pre-fill thẻ <think> rỗng để Qwen3 trả lời thẳng, không tốn token suy luận
+	sb.WriteString("<|im_start|>assistant\n<think>\n\n</think>\n\n")
 	return sb.String()
+}
+
+func cleanOutput(raw string) string {
+	if idx := strings.Index(raw, "</think>"); idx != -1 {
+		raw = raw[idx+len("</think>"):]
+	}
+	raw = strings.ReplaceAll(raw, "<|im_end|>", "")
+	raw = strings.ReplaceAll(raw, "<|endoftext|>", "")
+	return strings.TrimSpace(raw)
+}
+
+func buildArgs(fullPrompt string, maxTokens int, temp float64) []string {
+	args := []string{
+		"-m", "/model.asmbin",
+		"-p", fullPrompt,
+		"-n", strconv.Itoa(maxTokens),
+		"-t", numThreads,
+		"--raw", // Vì buildChatML đã tự bọc chuẩn ChatML Qwen3 đầy đủ system + lịch sử chat
+	}
+	if temp > 0 {
+		args = append(args, "--temp", fmt.Sprintf("%.2f", temp))
+	}
+	return args
 }
 
 func handleOllama(w http.ResponseWriter, r *http.Request, isChat bool) {
@@ -99,7 +123,7 @@ func handleOllama(w http.ResponseWriter, r *http.Request, isChat bool) {
 		stream = *req.Stream
 	}
 
-	maxTokens := 256
+	maxTokens := 512
 	if req.Options.NumPredict > 0 {
 		maxTokens = req.Options.NumPredict
 	}
@@ -110,12 +134,7 @@ func handleOllama(w http.ResponseWriter, r *http.Request, isChat bool) {
 	defer mu.Unlock()
 
 	startTime := time.Now()
-	cmd := exec.Command("/asm-llm",
-		"--model", "/model.asmbin",
-		"--prompt", fullPrompt,
-		"--max-tokens", strconv.Itoa(maxTokens),
-		"--threads", numThreads,
-	)
+	cmd := exec.Command("/asm-llm", buildArgs(fullPrompt, maxTokens, req.Options.Temperature)...)
 
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
@@ -188,10 +207,10 @@ func handleOllama(w http.ResponseWriter, r *http.Request, isChat bool) {
 		return
 	}
 
-	// Non-stream mode ("stream": false)
+	// Non-stream mode ("stream": false) - chế độ semi-zalo-ai sử dụng
 	outBytes, _ := io.ReadAll(stdout)
 	cmd.Wait()
-	text := strings.TrimSpace(string(outBytes))
+	text := cleanOutput(string(outBytes))
 	totalDur := time.Since(startTime).Nanoseconds()
 	estTokens := max(1, len([]rune(text))/4)
 
@@ -228,15 +247,10 @@ func handleLegacyGenerate(w http.ResponseWriter, r *http.Request) {
 	mu.Lock()
 	defer mu.Unlock()
 
-	out, _ := exec.Command("/asm-llm",
-		"--model", "/model.asmbin",
-		"--prompt", buildChatML("", nil, req.Prompt),
-		"--max-tokens", strconv.Itoa(req.MaxTokens),
-		"--threads", numThreads,
-	).Output()
+	out, _ := exec.Command("/asm-llm", buildArgs(buildChatML("", nil, req.Prompt), req.MaxTokens, 0)...).Output()
 
 	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]string{"output": strings.TrimSpace(string(out))})
+	json.NewEncoder(w).Encode(map[string]string{"output": cleanOutput(string(out))})
 }
 
 func main() {
@@ -260,7 +274,7 @@ func main() {
 
 	http.HandleFunc("/api/show", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		fmt.Fprint(w, `{"modelfile":"FROM qwen3:0.6b-asm","parameters":"num_ctx 4096","template":"{{ .Prompt }}","details":{"parent_model":"","format":"asmbin","family":"qwen3","families":["qwen3"],"parameter_size":"0.6B","quantization_level":"Q8_0"}}`)
+		fmt.Fprint(w, `{"modelfile":"FROM qwen3:0.6b-asm","parameters":"num_ctx 2048","template":"{{ .Prompt }}","details":{"parent_model":"","format":"asmbin","family":"qwen3","families":["qwen3"],"parameter_size":"0.6B","quantization_level":"Q8_0"}}`)
 	})
 
 	http.HandleFunc("/api/generate", func(w http.ResponseWriter, r *http.Request) {
